@@ -37,6 +37,21 @@ class SpectroCoinController extends ControllerBase
       return new Response('Invalid request method', 405);
     }
     try {
+      $gateways = \Drupal::entityTypeManager()
+        ->getStorage('commerce_payment_gateway')
+        ->loadByProperties(['plugin' => 'spectrocoin']);
+      $gateway_entity = reset($gateways);
+      if (! $gateway_entity) {
+        throw new \RuntimeException('SpectroCoin gateway not configured.');
+      }
+      $cfg = $gateway_entity->getPlugin()->getConfiguration();
+
+      $sc_merchant_client = new SCMerchantClient(
+        $cfg['project_id'],
+        $cfg['client_id'],
+        $cfg['client_secret']
+      );
+
       $contentType = $_SERVER['CONTENT_TYPE'] ?? '';
       if (stripos($contentType, 'application/json') !== false) {
         // 1) parse the JSON payload
@@ -45,24 +60,8 @@ class SpectroCoinController extends ControllerBase
           throw new InvalidArgumentException('Invalid JSON callback payload');
         }
 
-        $gateways = \Drupal::entityTypeManager()
-          ->getStorage('commerce_payment_gateway')
-          ->loadByProperties(['plugin' => 'spectrocoin']);
-        $gateway_entity = reset($gateways);
-        if (! $gateway_entity) {
-          throw new \RuntimeException('SpectroCoin gateway not configured.');
-        }
-        $plugin = $gateway_entity->getPlugin();
-        $cfg = $plugin->getConfiguration();
-
-        $sc_merchant_client = new SCMerchantClient(
-          $cfg['project_id'],
-          $cfg['client_id'],
-          $cfg['client_secret']
-        );
-
         $sc_order = $sc_merchant_client->getOrderById($order_callback->getUuid());
-        if (empty($sc_order['orderId']) || empty($sc_order['status'])) {
+        if (! is_array($sc_order) || empty($sc_order['orderId']) || empty($sc_order['status'])) {
           throw new InvalidArgumentException('Malformed order data from API');
         }
         $raw_status    = $sc_order['status'];
@@ -74,10 +73,24 @@ class SpectroCoinController extends ControllerBase
       } else {
         // if legacy callback
         $order_callback = $this->initCallbackFromPost();
-        $raw_status = $order_callback->getStatus();
-        $raw_order_id = $order_callback->getOrderId();
-        $receive_amount = $order_callback->getReceiveAmount();
-        $receive_currency = $order_callback->getReceiveCurrency();
+        if (! $order_callback) {
+          throw new InvalidArgumentException('Invalid form callback payload');
+        }
+
+        // Like the JSON callback, this is a notification: the order is read
+        // back from this project and acted on as the API reports it.
+        $sc_orders = $sc_merchant_client->findOrdersByOrderId($order_callback->getOrderId());
+        if (! is_array($sc_orders)) {
+          throw new \RuntimeException('Order lookup failed: ' . $sc_orders->getMessage());
+        }
+        $sc_order = $order_callback->selectOwnOrder($sc_orders, (string) $cfg['project_id']);
+        if ($sc_order === NULL || empty($sc_order['status'])) {
+          throw new InvalidArgumentException('Order not found in this project');
+        }
+        $raw_status = $sc_order['status'];
+        $raw_order_id = $sc_order['orderId'];
+        $receive_amount = $sc_order['receiveAmount'] ?? NULL;
+        $receive_currency = $sc_order['receiveCurrencyCode'] ?? NULL;
       }
 
       list($order_id, $payment_id) = explode('-', $raw_order_id);
@@ -97,6 +110,23 @@ class SpectroCoinController extends ControllerBase
         \Drupal::logger('commerce_spectrocoin')
           ->error('SpectroCoin Error: Order not found - Order ID: ' . $order_id);
         return new Response('Order not found', 404);
+      }
+
+      // orderId names both the order and the payment created for it, so the
+      // payment must be a SpectroCoin payment of that same order before either
+      // is changed.
+      $payment = \Drupal::entityTypeManager()->getStorage('commerce_payment')->load($payment_id);
+      $payment_gateway = $payment ? $payment->getPaymentGateway() : NULL;
+      if (! $payment
+          || (string) $payment->getOrderId() !== (string) $order->id()
+          || ! $payment_gateway
+          || $payment_gateway->getPluginId() !== 'spectrocoin') {
+        \Drupal::logger('commerce_spectrocoin')
+          ->error('SpectroCoin Error: payment @payment does not belong to order @order', [
+            '@payment' => $payment_id,
+            '@order' => $order_id,
+          ]);
+        return new Response('Payment does not belong to the order', 400);
       }
 
       // The order was created with receiveAmount / receiveCurrencyCode taken from
@@ -171,15 +201,8 @@ class SpectroCoinController extends ControllerBase
       $order->save();
 
       if ($statusEnum === SpectroCoin_OrderStatusEnum::PAID) {
-        $payment_storage = \Drupal::entityTypeManager()->getStorage('commerce_payment');
-        $payment = $payment_storage->load($payment_id);
-        if ($payment) {
-          $payment->setState('completed');
-          $payment->save();
-        } else {
-          \Drupal::logger('commerce_spectrocoin')
-            ->error('Payment not found for payment ID: ' . $payment_id);
-        }
+        $payment->setState('completed');
+        $payment->save();
       }
 
       $response = new Response('*ok*', 200);
