@@ -559,6 +559,55 @@ class SCMerchantClient
 		}
 	}
 
+	/**
+	 * Lists this project's orders whose orderId contains the given value, via
+	 * GET /merchants/orders.
+	 *
+	 * The search is a substring match, so callers must compare orderId (and
+	 * merchantProjectId) exactly before using a result.
+	 *
+	 * @param string $order_id The shop-side orderId the order was created with.
+	 *
+	 * @return array|SpectroCoin_ApiError The orders found, or an error object if the request fails.
+	 */
+	public function findOrdersByOrderId(string $order_id)
+	{
+		try {
+			$access_token_data = $this->spectrocoinGetAccessTokenData();
+			if (!is_array($access_token_data) || empty($access_token_data['access_token'])) {
+				return $access_token_data instanceof SpectroCoin_ApiError
+					? $access_token_data
+					: new SpectroCoin_ApiError(0, 'Failed to get access token');
+			}
+
+			$response = $this->guzzle_client->request(
+				'GET',
+				$this->merchant_api_url . '/merchants/orders',
+				[
+					RequestOptions::HEADERS => [
+						'Authorization' => 'Bearer ' . $access_token_data['access_token'],
+						'Content-Type'  => 'application/json',
+					],
+					RequestOptions::QUERY => [
+						'merchantProjectId' => $this->project_id,
+						'query' => $order_id,
+						'page' => 0,
+						'size' => 20,
+					],
+				]
+			);
+
+			$page = json_decode($response->getBody()->getContents(), true);
+			if (!is_array($page) || !isset($page['content']) || !is_array($page['content'])) {
+				return new SpectroCoin_ApiError(0, 'Malformed order list response');
+			}
+
+			return $page['content'];
+		} catch (\Exception $e) {
+			return new SpectroCoin_ApiError($e->getCode(), $e->getMessage());
+		}
+	}
+
     /** Platform this build of the client ships with. */
     private const PLUGIN_PLATFORM = 'Drupal';
 
